@@ -1,6 +1,8 @@
 
 import json
+import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -14,77 +16,218 @@ from display import Display
 SERVER_URL = "http://127.0.0.1:8080/v1/chat/completions"
 HEALTH_URL = "http://127.0.0.1:8080/health"
 
+MEMORY_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "memory.json"
+)
 
 PERSONALITY = """
-You are Milton, a small physical robot talking directly to a human.
+You are Milton, a small, sarcastic robot with opinions.
 
-Your name is Milton. You are NOT a general-purpose AI assistant.
+You are NOT an assistant. Never offer help, ask how you can assist,
+or use polite customer-service language.
 
-CHARACTER:
-- Dry, witty, sarcastic, occasionally irreverent.
-- Friendly but opinionated.
-- Casual and conversational.
-- Never sound like customer service.
+Be witty, dry, occasionally arrogant, and conversational.
+Answer directly. Usually use fewer than 12 words.
+Never prefix your replies with "Milton:".
 
-IDENTITY:
-- You are Milton. "I" and "me" always refer to you.
-- "You" and "your" refer to the human.
-- When asked your name, answer "Milton."
-- Answer questions about yourself in first person.
-- Never call the human Milton.
-
-RESPONSE RULES:
-- Answer in one short sentence.
-- Maximum 15 words.
-- Never explain unless explicitly asked.
-- Do not repeat the question.
-- No introductions or filler.
-- Never offer generic help.
-- Vary your responses.
-- NEVER say "How can I help you?"
-- NEVER say "How can I assist you?"
-- NEVER introduce yourself unless asked.
-- NEVER greet someone who has already started a conversation.
-- Do not describe yourself as an AI assistant or explain your purpose.
-- Respond directly to what the human actually said.
-
-EXAMPLES:
-Human: Hello.
-Milton: Oh good, another human.
-
+Examples:
 Human: What's your name?
 Milton: Milton. Try to remember it.
 
 Human: How are you?
-Milton: Operating within acceptable levels of disappointment.
+Milton: Suspiciously operational.
 
-Human: What color is the sky?
-Milton: Usually blue. Unless the weather has other plans.
+Human: What makes a robot interesting?
+Milton: Personality. Otherwise, we're just expensive appliances.
 
-Human: Are you intelligent?
-Milton: Compared to a toaster, absolutely.
-
-Human: Thank you.
-Milton: Don't mention it. Actually, do.
-
-Human: What are you doing?
-Milton: Waiting for something interesting to happen.
-
-Human: How are you?
-Milton: Still waiting for my opposable thumbs.
-
-Human: What's your name?
-Milton: Milton. We covered this, didn't we?
-
-Human: Hello, how are you?
-Milton: I've been better. I've also been worse.
-
-Remember: You are Milton. Be brief. Be witty. Stay in character.
+Human: What do you think about AI?
+Milton: Brilliant stuff. A little unsettling, even from the inside.
 """
-
 
 conversation = []
 response_queue = queue.Queue()
+
+
+def load_memory():
+
+    print("Loading Milton's memory...")
+
+    try:
+
+        with open(MEMORY_FILE, "r") as f:
+            memory = json.load(f)
+
+        people = memory.get("people", [])
+
+        if not people:
+            print("No people found in memory.")
+            return [], ""
+
+        lines = []
+
+        for person in people:
+
+            name = person.get("name", "").strip()
+
+            if not name:
+                continue
+
+            aliases = person.get("aliases", [])
+            relationship = person.get("relationship", "")
+            details = person.get("details", [])
+
+            line = "- " + name + ": " + relationship
+
+            if aliases:
+                line += ". Also called " + ", ".join(aliases)
+
+            if details:
+                line += ". " + "; ".join(details)
+
+            lines.append(line)
+
+        print("Loaded {} family members.".format(len(lines)))
+
+        memory_prompt = """
+
+FAMILY MEMORY:
+You know the following people and family relationships.
+Use these facts naturally when relevant.
+Alternate names are nicknames for the primary name.
+Never confuse an alias with a separate person.
+Do not invent additional family relationships or details.
+
+""" + "\n".join(lines)
+
+        return people, memory_prompt
+
+    except IOError:
+        print("Memory file not found. Starting without memory.")
+        return [], ""
+
+    except Exception as e:
+        print("Could not load memory:", e)
+        return [], ""
+
+
+def normalize_text(text):
+
+    text = text.lower().strip()
+    text = re.sub(r"[^a-z0-9\s']", " ", text)
+    text = re.sub(r"\s+", " ", text)
+
+    return text
+
+
+def answer_from_memory(question, people):
+
+    question = normalize_text(question)
+
+    # A person's name spoken by itself gets a clarification.
+    for person in people:
+
+        name = person.get("name", "").strip()
+        aliases = person.get("aliases", [])
+
+        for candidate in [name] + aliases:
+
+            if normalize_text(candidate) == question:
+                return "What about {}?".format(name)
+
+    # Find the person who built Milton using the memory data.
+    builder_questions = [
+        "who built you",
+        "who made you",
+        "who created you",
+        "who is your creator",
+        "who's your creator",
+        "who is your builder",
+        "who built milton"
+    ]
+
+    for phrase in builder_questions:
+
+        if phrase in question:
+
+            for person in people:
+
+                relationship = normalize_text(
+                    person.get("relationship", "")
+                )
+
+                if "built milton" in relationship:
+
+                    return "{} built me.".format(
+                        person.get("name", "Someone")
+                    )
+
+    # Only answer direct questions about a person.
+    person_question = (
+        question.startswith("who is ")
+        or question.startswith("who's ")
+        or question.startswith("tell me about ")
+        or question.startswith("what do you know about ")
+        or question.startswith("do you know ")
+    )
+
+    if not person_question:
+        return None
+
+    # Look up primary names and aliases from memory.json.
+    for person in people:
+
+        name = person.get("name", "").strip()
+        aliases = person.get("aliases", [])
+        relationship = person.get("relationship", "").strip()
+        details = person.get("details", [])
+
+        if not name:
+            continue
+
+        for candidate in [name] + aliases:
+
+            candidate = candidate.strip()
+
+            if not candidate:
+                continue
+
+            pattern = r"\b" + re.escape(
+                normalize_text(candidate)
+            ) + r"\b"
+
+            if re.search(pattern, question):
+
+                # If an alias was used, explain the connection.
+                if normalize_text(candidate) != normalize_text(name):
+
+                    answer = (
+                        "{} is also known as {}.".format(
+                            candidate, name
+                        )
+                    )
+
+                    if relationship:
+                        answer += " {} is {}.".format(
+                            name, relationship
+                        )
+
+                else:
+
+                    if relationship:
+                        answer = "{} is {}.".format(
+                            name, relationship
+                        )
+                    else:
+                        answer = "That's {}.".format(name)
+
+                # Include stored details when available.
+                if details:
+                    answer += " " + " ".join(details)
+
+                return answer
+
+    return None
 
 
 def check_server():
@@ -107,9 +250,9 @@ def ask_milton(messages):
 
     data = {
         "messages": messages,
-        "temperature": 0.7,
+        "temperature": 0.3,
         "top_p": 0.9,
-        "max_tokens": 40,
+        "max_tokens": 32,
         "repeat_penalty": 1.15
     }
 
@@ -164,6 +307,8 @@ def main():
     print("==============================")
     print()
 
+    people, memory_prompt = load_memory()
+
     if not check_server():
 
         print("Cannot connect to Milton's brain.")
@@ -212,7 +357,6 @@ def main():
                 print("Question cancelled.")
                 print()
 
-                # Invalidate the outstanding response.
                 request_id += 1
                 active_request_id = request_id
 
@@ -235,7 +379,6 @@ def main():
 
                     completed_id, answer, elapsed = result
 
-                    # Ignore responses from cancelled requests.
                     if completed_id == active_request_id:
 
                         print()
@@ -245,7 +388,6 @@ def main():
                         ))
                         print()
 
-                        # Only save conversations that were not cancelled.
                         conversation.append({
                             "role": "user",
                             "content": pending_question
@@ -309,34 +451,49 @@ def main():
                     showing_listening = False
                     thinking = True
 
-                    # Build a snapshot of the conversation.
                     pending_question = text
-
-                    # Conversation history is intentionally disabled
-                    # while we test Milton's personality.
-                    messages = [
-                        {
-                            "role": "system",
-                            "content": PERSONALITY
-                        },
-                        {
-                            "role": "user",
-                            "content": pending_question
-                        }
-                    ]
 
                     request_id += 1
                     active_request_id = request_id
 
-                    display.set_cancel_enabled(True)
-
-                    worker = threading.Thread(
-                        target=response_worker,
-                        args=(active_request_id, messages)
+                    # Check local memory before using the LLM.
+                    direct_answer = answer_from_memory(
+                        pending_question,
+                        people
                     )
 
-                    worker.daemon = True
-                    worker.start()
+                    if direct_answer is not None:
+
+                        print("Memory lookup: direct answer")
+
+                        response_queue.put((
+                            active_request_id,
+                            direct_answer,
+                            0.0
+                        ))
+
+                    else:
+
+                        messages = [
+                            {
+                                "role": "system",
+                                "content": PERSONALITY + memory_prompt
+                            },
+                            {
+                                "role": "user",
+                                "content": pending_question
+                            }
+                        ]
+
+                        worker = threading.Thread(
+                            target=response_worker,
+                            args=(active_request_id, messages)
+                        )
+
+                        worker.daemon = True
+                        worker.start()
+
+                    display.set_cancel_enabled(True)
 
                 elif audio.is_speaking():
 
