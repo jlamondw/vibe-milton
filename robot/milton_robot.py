@@ -57,68 +57,67 @@ def load_memory():
     print("Loading Milton's memory...")
 
     try:
-
         with open(MEMORY_FILE, "r") as f:
             memory = json.load(f)
 
-        people = memory.get("people", [])
+        if not isinstance(memory, dict):
+            memory = {}
 
-        if not people:
-            print("No people found in memory.")
-            return [], ""
+        memory.setdefault("people", [])
+        memory.setdefault("todos", [])
 
-        lines = []
+        if not isinstance(memory["people"], list):
+            memory["people"] = []
 
-        for person in people:
+        if not isinstance(memory["todos"], list):
+            memory["todos"] = []
 
-            name = person.get("name", "").strip()
+        print("Loaded {} family members and {} to-do items.".format(
+            len(memory["people"]),
+            len([item for item in memory["todos"]
+                 if not item.get("done", False)])
+        ))
 
-            if not name:
-                continue
-
-            aliases = person.get("aliases", [])
-            relationship = person.get("relationship", "")
-            details = person.get("details", [])
-
-            line = "- " + name + ": " + relationship
-
-            if aliases:
-                line += ". Also called " + ", ".join(aliases)
-
-            if details:
-                line += ". " + "; ".join(details)
-
-            lines.append(line)
-
-        print("Loaded {} family members.".format(len(lines)))
-
-        memory_prompt = """
-
-FAMILY MEMORY:
-You know the following people and family relationships.
-Use these facts naturally when relevant.
-Alternate names are nicknames for the primary name.
-Never confuse an alias with a separate person.
-Do not invent additional family relationships or details.
-
-""" + "\n".join(lines)
-
-        return people, memory_prompt
+        return memory
 
     except IOError:
-        print("Memory file not found. Starting without memory.")
-        return [], ""
+        print("Memory file not found. Starting with empty memory.")
+        return {"people": [], "todos": []}
 
     except Exception as e:
         print("Could not load memory:", e)
-        return [], ""
+        return {"people": [], "todos": []}
+
+
+def save_memory(memory):
+
+    temp_file = MEMORY_FILE + ".tmp"
+
+    try:
+        with open(temp_file, "w") as f:
+            json.dump(memory, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+        os.replace(temp_file, MEMORY_FILE)
+        return True
+
+    except Exception as e:
+        print("Could not save memory:", e)
+
+        try:
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+        except Exception:
+            pass
+
+        return False
 
 
 def normalize_text(text):
 
     text = text.lower().strip()
     text = re.sub(r"[^a-z0-9\s']", " ", text)
-    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
 
     return text
 
@@ -149,6 +148,219 @@ def answer_from_date(question):
     today = datetime.datetime.now()
     date_text = today.strftime("%A, %B %d, %Y").replace(" 0", " ")
     return "It's {}.".format(date_text)
+
+
+
+
+def normalize_task_key(text):
+    """Return task words with common speech-recognition variations folded."""
+    text = normalize_text(text)
+    words = []
+    variations = {
+        "changing": "change",
+        "changed": "change",
+        "changes": "change",
+        "oils": "oil",
+    }
+    ignored = set(["the", "a", "an", "my", "to", "do", "list", "please"])
+    for word in text.split():
+        word = variations.get(word, word)
+        if word not in ignored:
+            words.append(word)
+    return set(words)
+
+
+def find_person_in_text(text, people):
+    """Find a known person's name or alias at the start of a phrase."""
+
+    normalized = normalize_text(text)
+
+    for person in people:
+        name = person.get("name", "").strip()
+        aliases = person.get("aliases", [])
+
+        for candidate in [name] + aliases:
+            candidate = candidate.strip()
+
+            if not candidate:
+                continue
+
+            normalized_candidate = normalize_text(candidate)
+
+            if normalized.startswith(normalized_candidate + " "):
+                remainder = normalized[len(normalized_candidate):].strip()
+                return person, remainder
+
+    return None, normalized
+
+
+def handle_memory_command(question, memory):
+    """Handle explicit save/list/complete/remove commands locally."""
+
+    raw = question.strip()
+    normalized = normalize_text(raw)
+    people = memory.get("people", [])
+    todos = memory.setdefault("todos", [])
+
+    # List outstanding tasks.
+    list_phrases = [
+        "what are my to dos",
+        "what are my todos",
+        "what is on my to do list",
+        "what's on my to do list",
+        "whats on my to do list",
+        "what is on my todo list",
+        "whats on my todo list",
+        "list my tasks",
+        "list my to dos",
+        "show my to dos",
+        "show my todos"
+    ]
+
+    if normalized in [normalize_text(p) for p in list_phrases]:
+        outstanding = [item.get("task", "") for item in todos
+                       if not item.get("done", False)]
+        if not outstanding:
+            return "Your to-do list is empty. Miraculous."
+
+        return "You need to: " + "; ".join(outstanding) + "."
+
+    # Add a to-do only when explicitly requested.
+    todo_prefixes = [
+        "remember that i need to ",
+        "remember i need to ",
+        "remember that i have to ",
+        "remember i have to ",
+        "add a to do ",
+        "add a todo ",
+        "add to my to do list ",
+        "add to my todo list ",
+        "add a to do: ",
+        "add a todo: "
+    ]
+
+    for prefix in todo_prefixes:
+        if normalized.startswith(prefix):
+            task = raw[len(prefix):].strip(" .")
+            if not task:
+                return "What exactly am I supposed to remember?"
+
+            task_key = normalize_text(task)
+            for item in todos:
+                if normalize_text(item.get("task", "")) == task_key:
+                    return "That's already on your list. I do pay attention."
+
+            todos.append({"task": task, "done": False})
+            if save_memory(memory):
+                return "Fine. I'll remember that."
+            todos.pop()
+            return "I couldn't save that. My memory is being difficult."
+
+    # Complete an item.
+    complete_prefixes = [
+        "mark as done ", "mark ", "complete ", "finish ",
+        "i finished ", "i completed "
+    ]
+
+    for prefix in complete_prefixes:
+        if normalized.startswith(prefix):
+            target = normalized[len(prefix):].strip()
+            target = re.sub(r"^(.*) as done$", r"\1", target)
+            for item in todos:
+                task_key = normalize_text(item.get("task", ""))
+                if (not item.get("done", False)
+                        and target
+                        and (target in task_key or task_key in target)):
+                    item["done"] = True
+                    if save_memory(memory):
+                        return "Done. One less thing for the human."
+                    item["done"] = False
+                    return "I couldn't update my memory."
+            return "I can't find that task on your list."
+
+    # Remove an item. Strip command wording, then compare simplified task
+    # words so Vosk variations such as "changing oil" match "change the oil".
+    remove_prefixes = [
+        "remove the to do ", "remove the todo ",
+        "delete the to do ", "delete the todo ",
+        "remove ", "delete ", "take off "
+    ]
+
+    for prefix in remove_prefixes:
+        if normalized.startswith(prefix):
+            target = normalized[len(prefix):].strip()
+            target = re.sub(
+                r"\s+(from|off) my (to do|todo|to dos|todos) list$",
+                "", target
+            ).strip()
+            target = re.sub(r"^(the|a|an)\s+", "", target)
+            target_key = normalize_task_key(target)
+
+            if not target_key:
+                return "Which task should I remove?"
+
+            matches = []
+            for index, item in enumerate(todos):
+                if item.get("done", False):
+                    continue
+                task_key = normalize_task_key(item.get("task", ""))
+                if target_key == task_key:
+                    matches.append(index)
+                elif (target_key.issubset(task_key)
+                      and len(target_key) >= 2):
+                    matches.append(index)
+
+            if len(matches) == 1:
+                index = matches[0]
+                removed = todos.pop(index)
+                if save_memory(memory):
+                    return "Removed. It never stood a chance."
+                todos.insert(index, removed)
+                return "I couldn't update my memory."
+
+            if len(matches) > 1:
+                return "That matches more than one task. Be more specific."
+
+            return "I can't find that task on your list."
+
+    # Save a fact about an existing person.
+    save_prefixes = ["remember that ", "remember "]
+    for prefix in save_prefixes:
+        if normalized.startswith(prefix):
+            remainder_raw = raw[len(prefix):].strip()
+            person, fact = find_person_in_text(remainder_raw, people)
+
+            if person is not None and fact:
+                details = person.setdefault("details", [])
+                fact_key = normalize_text(fact)
+
+                if any(normalize_text(existing) == fact_key
+                       for existing in details):
+                    return "I already know that. Try to keep up."
+
+                # Keep the user's original capitalization and punctuation.
+                fact_text = remainder_raw[len(
+                    remainder_raw.split()[0]
+                ):].strip()
+                # Use the normalized remainder when punctuation/case makes
+                # the original boundary ambiguous.
+                if not fact_text:
+                    fact_text = fact
+
+                details.append(fact_text.rstrip(".") + ".")
+                if save_memory(memory):
+                    return "Fine. I'll remember that."
+                details.pop()
+                return "I couldn't save that. My memory is being difficult."
+
+            # Don't mistake a to-do or an unknown person for a person fact.
+            if normalized.startswith(("remember that i ", "remember i ")):
+                return None
+
+            if remainder_raw:
+                return "Who should I remember that about?"
+
+    return None
 
 
 def answer_from_memory(question, people):
@@ -199,6 +411,7 @@ def answer_from_memory(question, people):
         or question.startswith("who's ")
         or question.startswith("tell me about ")
         or question.startswith("what do you know about ")
+        or question.startswith("what do you remember about ")
         or question.startswith("do you know ")
     )
 
@@ -377,7 +590,8 @@ def main():
     print("==============================")
     print()
 
-    people, memory_prompt = load_memory()
+    memory = load_memory()
+    people = memory.get("people", [])
 
     if not check_server():
 
@@ -541,10 +755,16 @@ def main():
                     request_id += 1
                     active_request_id = request_id
 
-                    # Answer the date directly using the Jetson's clock.
-                    direct_answer = answer_from_date(pending_question)
+                    # Handle explicit memory commands locally first.
+                    direct_answer = handle_memory_command(
+                        pending_question,
+                        memory
+                    )
 
-                    # If this is not a date question, check local memory.
+                    # Date and known-person questions are also local lookups.
+                    if direct_answer is None:
+                        direct_answer = answer_from_date(pending_question)
+
                     if direct_answer is None:
                         direct_answer = answer_from_memory(
                             pending_question,
